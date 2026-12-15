@@ -226,6 +226,160 @@ private:
     int32_t qTerms{0};
 };
 
+template <typename T>
+class ZoApplyWeightedKernel {
+public:
+    __aicore__ inline ZoApplyWeightedKernel() {}
+
+    __aicore__ inline void Init(
+        GM_ADDR out,
+        GM_ADDR coordWeights,
+        GM_ADDR seeds,
+        GM_ADDR coeffs,
+        int64_t startOffset,
+        int64_t totalCount,
+        int32_t qTerms,
+        int32_t addFlag) {
+        this->startOffset = startOffset;
+        this->totalCount = totalCount;
+        this->qTerms = qTerms > MAX_TERMS ? MAX_TERMS : qTerms;
+        this->addFlag = addFlag;
+
+        int32_t blockIdx = GetBlockIdx();
+        int32_t blockNum = GetBlockNum();
+
+        int64_t align = 16;
+        int64_t totalAligned = (totalCount + align - 1) / align;
+        int64_t perCoreBlocks = (totalAligned + blockNum - 1) / blockNum;
+        this->coreStart = static_cast<int64_t>(blockIdx) * perCoreBlocks * align;
+        int64_t coreEnd = this->coreStart + perCoreBlocks * align;
+        if (coreEnd > totalCount) {
+            coreEnd = totalCount;
+        }
+        this->coreLen = (coreEnd > this->coreStart) ? (coreEnd - this->coreStart) : 0;
+
+        outGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(out) + startOffset, totalCount);
+        cwGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(coordWeights) + startOffset, totalCount);
+        seedsGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(seeds), this->qTerms);
+        coeffsGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(coeffs), this->qTerms);
+
+        pipe.InitBuffer(bufW, TILE_LEN * sizeof(T));
+        pipe.InitBuffer(bufAcc, TILE_LEN * sizeof(float));
+        pipe.InitBuffer(bufU1, TILE_LEN * sizeof(float));
+        pipe.InitBuffer(bufU2, TILE_LEN * sizeof(float));
+        pipe.InitBuffer(bufIdx, TILE_LEN * sizeof(int32_t));
+        pipe.InitBuffer(bufX, TILE_LEN * sizeof(int32_t));
+        pipe.InitBuffer(bufShifted, TILE_LEN * sizeof(int32_t));
+        pipe.InitBuffer(bufTmp1, TILE_LEN * sizeof(int32_t));
+        pipe.InitBuffer(bufTmp2, TILE_LEN * sizeof(int32_t));
+        pipe.InitBuffer(bufMask24, TILE_LEN * sizeof(int32_t));
+    }
+
+    __aicore__ inline void Process() {
+        if (coreLen <= 0 || qTerms <= 0) {
+            return;
+        }
+
+        int32_t seedLo[MAX_TERMS];
+        int32_t seedHi[MAX_TERMS];
+        float coeffVal[MAX_TERMS];
+        for (int32_t j = 0; j < qTerms; ++j) {
+            int64_t s = seedsGm.GetValue(j);
+            seedLo[j] = static_cast<int32_t>((s * 1000003LL) ^ 0x243f6a88LL);
+            seedHi[j] = static_cast<int32_t>((s * 2654435761LL) ^ 0x85a308d3LL);
+            coeffVal[j] = coeffsGm.GetValue(j);
+        }
+
+        LocalTensor<T> wLocal = bufW.Get<T>();
+        LocalTensor<float> accLocal = bufAcc.Get<float>();
+        LocalTensor<float> u1Local = bufU1.Get<float>();
+        LocalTensor<float> u2Local = bufU2.Get<float>();
+        LocalTensor<int32_t> idxLocal = bufIdx.Get<int32_t>();
+        LocalTensor<int32_t> xLocal = bufX.Get<int32_t>();
+        LocalTensor<int32_t> shiftedLocal = bufShifted.Get<int32_t>();
+        LocalTensor<int32_t> tmp1Local = bufTmp1.Get<int32_t>();
+        LocalTensor<int32_t> tmp2Local = bufTmp2.Get<int32_t>();
+        LocalTensor<int32_t> mask24Local = bufMask24.Get<int32_t>();
+
+        Duplicate(mask24Local, static_cast<int32_t>(0x00FFFFFF), TILE_LEN);
+
+        for (int64_t off = 0; off < coreLen; off += TILE_LEN) {
+            int32_t n = static_cast<int32_t>((coreLen - off) < TILE_LEN ? (coreLen - off) : TILE_LEN);
+            int32_t nPad = ((n + 15) / 16) * 16;
+            int64_t globalBase = startOffset + coreStart + off;
+
+            CreateVecIndex(idxLocal, static_cast<int32_t>(globalBase), nPad);
+            Duplicate(accLocal, 0.0f, nPad);
+
+            for (int32_t j = 0; j < qTerms; ++j) {
+                HashToUniform01(u1Local, idxLocal, seedLo[j], xLocal, shiftedLocal, tmp1Local, tmp2Local, mask24Local, nPad);
+                HashToUniform01(u2Local, idxLocal, seedHi[j], xLocal, shiftedLocal, tmp1Local, tmp2Local, mask24Local, nPad);
+
+                Ln(u1Local, u1Local, nPad);
+                Muls(u1Local, u1Local, -2.0f, nPad);
+                Sqrt(u1Local, u1Local, nPad);
+
+                Muls(u2Local, u2Local, 6.283185307179586f, nPad);
+                Adds(u2Local, u2Local, -3.141592653589793f, nPad);
+
+                LocalTensor<float> cosLocal = tmp1Local.ReinterpretCast<float>();
+                LocalTensor<float> t2Local = tmp2Local.ReinterpretCast<float>();
+                FastCosPoly(cosLocal, u2Local, t2Local, nPad);
+
+                Mul(u1Local, u1Local, cosLocal, nPad);
+                Axpy(accLocal, u1Local, coeffVal[j], nPad);
+            }
+            PipeBarrier<PIPE_ALL>();
+
+            // Load coordinate weights (FP32) into u2Local and multiply in UB
+            DataCopyExtParams cwInParams{1, static_cast<uint32_t>(n * sizeof(float)), 0, 0, 0};
+            DataCopyPadExtParams<float> cwPadParams{false, 0, 0, 0.0f};
+            DataCopyPad(u2Local, cwGm[coreStart + off], cwInParams, cwPadParams);
+            PipeBarrier<PIPE_ALL>();
+            Mul(accLocal, accLocal, u2Local, nPad);
+
+            if (addFlag != 0) {
+                DataCopyExtParams copyInParams{1, static_cast<uint32_t>(n * sizeof(T)), 0, 0, 0};
+                DataCopyPadExtParams<T> padParams{false, 0, 0, static_cast<T>(0)};
+                DataCopyPad(wLocal, outGm[coreStart + off], copyInParams, padParams);
+                PipeBarrier<PIPE_ALL>();
+                if constexpr (std::is_same<T, float>::value) {
+                    Add(wLocal, wLocal, accLocal, nPad);
+                } else {
+                    Cast(u1Local, wLocal, RoundMode::CAST_NONE, nPad);
+                    Add(u1Local, u1Local, accLocal, nPad);
+                    Cast(wLocal, u1Local, RoundMode::CAST_RINT, nPad);
+                }
+            } else {
+                if constexpr (std::is_same<T, float>::value) {
+                    Adds(wLocal, accLocal, 0.0f, nPad);
+                } else {
+                    Cast(wLocal, accLocal, RoundMode::CAST_RINT, nPad);
+                }
+            }
+            PipeBarrier<PIPE_ALL>();
+
+            DataCopyExtParams copyOutParams{1, static_cast<uint32_t>(n * sizeof(T)), 0, 0, 0};
+            DataCopyPad(outGm[coreStart + off], wLocal, copyOutParams);
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+
+private:
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> bufW, bufAcc, bufU1, bufU2, bufIdx, bufX, bufShifted, bufTmp1, bufTmp2, bufMask24;
+    GlobalTensor<T> outGm;
+    GlobalTensor<float> cwGm;
+    GlobalTensor<int64_t> seedsGm;
+    GlobalTensor<float> coeffsGm;
+    int64_t startOffset{0};
+    int64_t totalCount{0};
+    int64_t coreStart{0};
+    int64_t coreLen{0};
+    int32_t qTerms{0};
+    int32_t addFlag{1};
+};
+
 }  // namespace
 
 extern "C" __global__ __aicore__ void zo_apply_fp32_kernel(
@@ -244,6 +398,22 @@ extern "C" __global__ __aicore__ void zo_apply_bf16_kernel(
     op.Process();
 }
 
+extern "C" __global__ __aicore__ void zo_apply_weighted_fp32_kernel(
+    GM_ADDR out, GM_ADDR coordWeights, GM_ADDR seeds, GM_ADDR coeffs,
+    int64_t startOffset, int64_t totalCount, int32_t qTerms, int32_t addFlag) {
+    ZoApplyWeightedKernel<float> op;
+    op.Init(out, coordWeights, seeds, coeffs, startOffset, totalCount, qTerms, addFlag);
+    op.Process();
+}
+
+extern "C" __global__ __aicore__ void zo_apply_weighted_bf16_kernel(
+    GM_ADDR out, GM_ADDR coordWeights, GM_ADDR seeds, GM_ADDR coeffs,
+    int64_t startOffset, int64_t totalCount, int32_t qTerms, int32_t addFlag) {
+    ZoApplyWeightedKernel<bfloat16_t> op;
+    op.Init(out, coordWeights, seeds, coeffs, startOffset, totalCount, qTerms, addFlag);
+    op.Process();
+}
+
 #ifndef ASCENDC_CPU_DEBUG
 extern "C" void launch_zo_apply_fp32(
     uint32_t blockDim, void* stream,
@@ -259,5 +429,21 @@ extern "C" void launch_zo_apply_bf16(
     int64_t startOffset, int64_t totalCount, int32_t qTerms) {
     zo_apply_bf16_kernel<<<blockDim, nullptr, stream>>>(
         weights, seeds, coeffs, startOffset, totalCount, qTerms);
+}
+
+extern "C" void launch_zo_apply_weighted_fp32(
+    uint32_t blockDim, void* stream,
+    void* out, void* coordWeights, void* seeds, void* coeffs,
+    int64_t startOffset, int64_t totalCount, int32_t qTerms, int32_t addFlag) {
+    zo_apply_weighted_fp32_kernel<<<blockDim, nullptr, stream>>>(
+        out, coordWeights, seeds, coeffs, startOffset, totalCount, qTerms, addFlag);
+}
+
+extern "C" void launch_zo_apply_weighted_bf16(
+    uint32_t blockDim, void* stream,
+    void* out, void* coordWeights, void* seeds, void* coeffs,
+    int64_t startOffset, int64_t totalCount, int32_t qTerms, int32_t addFlag) {
+    zo_apply_weighted_bf16_kernel<<<blockDim, nullptr, stream>>>(
+        out, coordWeights, seeds, coeffs, startOffset, totalCount, qTerms, addFlag);
 }
 #endif

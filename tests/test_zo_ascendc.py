@@ -5,7 +5,7 @@ import zo_ascendc_ext
 
 
 def main():
-    dev = torch.device("npu:5")
+    dev = torch.device("npu:4")
     torch.npu.set_device(dev)
 
     # 1. Distribution quality test (4M elements, FP32)
@@ -68,7 +68,30 @@ def main():
     print(f"[LINEARITY] Q=5 max_abs_err={lin_err:.3e}")
     assert lin_err < 1e-5, f"Linearity failed: {lin_err}"
 
-    # 4. BF16 speed benchmark (100M params, Q=1 and Q=50 -> extrapolate to 3.09B Qwen)
+    # 4. apply_weighted (HiSo) exactness check (add=False and add=True)
+    cw = torch.linspace(0.5, 2.5, 500_000, device=dev, dtype=torch.float32)
+    w_ref = w_fused * cw
+    w_w0 = torch.full((500_000,), 99.0, device=dev, dtype=torch.float32)
+    zo_ascendc_ext.apply_weighted(
+        w_w0, cw,
+        torch.tensor(s_list, device=dev, dtype=torch.int64),
+        torch.tensor(c_list, device=dev, dtype=torch.float32),
+        0, 500_000, False, 40,
+    )
+    w_w1 = torch.ones(500_000, device=dev, dtype=torch.float32)
+    zo_ascendc_ext.apply_weighted(
+        w_w1, cw,
+        torch.tensor(s_list, device=dev, dtype=torch.int64),
+        torch.tensor(c_list, device=dev, dtype=torch.float32),
+        0, 500_000, True, 40,
+    )
+    torch.npu.synchronize()
+    err_w0 = float((w_w0 - w_ref).abs().max().item())
+    err_w1 = float((w_w1 - (1.0 + w_ref)).abs().max().item())
+    print(f"[WEIGHTED] add=False max_err={err_w0:.3e} | add=True max_err={err_w1:.3e}")
+    assert err_w0 < 1e-5 and err_w1 < 1e-5, f"apply_weighted failed: {err_w0}, {err_w1}"
+
+    # 5. BF16 speed benchmark (100M params, Q=1 and Q=50 -> extrapolate to 3.09B Qwen)
     nb = 100_000_000
     wb = torch.zeros(nb, device=dev, dtype=torch.bfloat16)
     s1 = torch.tensor([42], device=dev, dtype=torch.int64)
